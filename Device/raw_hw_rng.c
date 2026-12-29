@@ -24,6 +24,7 @@
 #include <linux/delay.h>         /* usleep_range */
 #include <linux/sched.h>         /* cond_resched */
 #include <linux/sched/signal.h>  /* signal_pending */
+#include <asm/cpufeature.h>       /* boot_cpu_has (RDSEED), since 2.1 */
 #include <asm/processor.h>        /* Basis-Header und Fallback für ältere Kernel */
 
 /* Dynamische Header-Auflösung für Kernel ab ~7.x */
@@ -36,7 +37,7 @@
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("J.C.A. Greve");
 MODULE_DESCRIPTION("Unified High-Speed Hardware TRNG Device (Zhaoxin PadLock & Intel/AMD RDSEED)");
-MODULE_VERSION("2.0");
+MODULE_VERSION("2.1");
 
 #define RNG_BACKEND_NONE     0
 #define RNG_BACKEND_RDSEED   1
@@ -85,10 +86,20 @@ static unsigned int xstore_fill(u8 *buf, unsigned int buf_len)
 	int retries = RNG_SPIN_RETRIES;
 
 	do {
+		/*
+		 * Since 2.1: XSTORE writes at [EDI] and advances
+		 * EDI by the byte count - EDI is an in/out operand with a fresh
+		 * pointer per call ('+D', like drivers/char/hw_random/via-rng.c),
+		 * EDX likewise ('+d'). As a pure input ('D') GCC could keep the
+		 * advanced pointer across the inlined loop and run over the stack.
+		 */
+		u8 *p = buf;
+		u32 q = 0;
+
 		asm volatile(
 			".byte 0x0F, 0xA7, 0xC0\n\t"
-			: "=a" (generated), "=m" (*buf)
-			: "D" (buf), "d" (0)
+			: "=m" (*buf), "=a" (generated), "+d" (q), "+D" (p)
+			:
 			: "memory"
 		);
 
@@ -314,8 +325,12 @@ static int __init raw_hw_rng_init(void)
 
 	/* 2. Fallback: Intel / AMD RDSEED */
 	if (active_rng_type == RNG_BACKEND_NONE) {
-		cpuid_count(7, 0, &eax, &ebx, &ecx, &edx);
-		if (ebx & (1 << 18)) {  /* EBX bit 18 = RDSEED */
+		/*
+		 * Since 2.1: the kernel's feature bits instead of
+		 * CPUID leaf 7 - old CPUs without leaf 7 mirror the highest leaf,
+		 * and clearcpuid= switched-off features count as absent.
+		 */
+		if (boot_cpu_has(X86_FEATURE_RDSEED)) {
 			active_rng_type = RNG_BACKEND_RDSEED;
 			active_backend  = "intel-amd-rdseed";
 			rng_misc.name   = "raw_rdseed";
